@@ -1447,7 +1447,16 @@ hook_limits(lim::Limits, backend) =
 # Padding the intermediate arrays: a pass that reads and writes with a large power-of-two
 # stride (64 rows 2 MB apart) runs at a third of the bandwidth beyond the SLC; with padded
 # buffers each pass has at most one such side (4096²: 0.83× Metal instead of 1.03×).
-default_pad(dims, region, T, prof = :apple, lim = LIM0) = prof === :apple && length(dims) > 1 && any(>(1), region) && beyond_slc(prod(dims) * sizeof(Complex{T}), lim) ? 64 : 0
+# From half the SLC on, a pass along a dimension whose stride is a power of two depends on
+# where its two arrays lie: with source and destination close modulo its stride it takes up
+# to 3.2 times as long (M1 Max, 2048² second pass of dim 2, stride 1 MiB). Padding removes
+# that (2048²: mean over placements 612 → 577 µs, worst 882 → 587). Up to 16 MB placement does
+# not matter; without a power-of-two stride padding only costs its index map (0–2 %).
+function pads(dims, region, bytes, lim)
+  beyond_slc(bytes, lim) && return true
+  bytes > lim.slc ÷ 2 && any(d -> d > 1 && ispow2(prod(dims[1:d-1])), region)
+end
+default_pad(dims, region, T, prof = :apple, lim = LIM0) = prof === :apple && length(dims) > 1 && any(>(1), region) && pads(dims, region, prod(dims) * sizeof(Complex{T}), lim) ? 64 : 0
 
 
 # y = DFT(x) without synchronization: kernels are queued in order on the backend's stream

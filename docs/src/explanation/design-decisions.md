@@ -718,6 +718,7 @@ runs, main against the change, median of three processes): 128³ 0.84, 2^22 0.96
 4096², 64³, 256³ and 128³×8 0.99–1.00, 2048² 1.07. The 2048² case depends on where the buffers
 lie: its last pass (power-of-two stride) takes 148 to 282 µs depending on the address of the
 array it reads, with the same kernel, so the order of allocation decides it on either version.
+The padded intermediates from half the system level cache on (next section) remove that.
 
 **Status of `lines`.** Experimental. Unlike the scratch array, which the vendor FFTs offer too
 (a work area set by the caller), no FFT library we know has this form: FFTW and cuFFT express
@@ -730,6 +731,35 @@ suits fixed selections (one per plan) and not selections that change from call t
 and in-place transforms (`mul!(x, p, x)`) are not covered. The r2r plans keep their own buffers.
 
 ## Scope
+## GPU: padded intermediates from half the system level cache (Apple)
+
+**Decision (2026-12-01).** On Apple GPUs the intermediate arrays of a multi-dimensional plan use
+the padded layout (64 elements after each run of the first dimension, only where a pass has
+large strides on both sides) from half the system level cache on, when a transformed dimension
+has a power-of-two stride; beyond 5/6 of the cache as before for all sizes.
+
+**Why.** Between half the cache and its size a pass along a power-of-two stride depends on where
+its source and destination lie. On the Apple M1 Max (48 MB cache), the second pass of dimension 2
+of 2048² `Float32` reads and writes with a stride of 1 MiB; with the source placed in steps of
+32 KB against the destination, it takes 147–152 µs except in a window of about 256 KB per MiB,
+where it rises to 471 µs (source 64 KB before the destination modulo 1 MiB). The allocator decides
+the placement, so a plan hits the window often enough to show up in A/B runs. Padding moves the
+addresses of successive rows apart and removes the dependence.
+
+Measurements on the M1 Max GPU, `Float32`, y placed at 32 offsets 32 KB apart, mean and worst of
+the medians, µs:
+
+| case | before | after |
+|---|---|---|
+| 2048² | 634 / 892 | 595 / 605 |
+| 256²×64 | 681 / 996 | 600 / 606 |
+| 1024×4096 | 628 / 753 | 596 / 616 |
+| 1920² (not padded, control) | 535 / 541 | 540 / 554 |
+
+Up to 16 MB (1024², 128³, 2048×1024) the placement makes no difference and padding is neutral; for
+sizes without a power-of-two stride between half the cache and 5/6 of it (1920², 2304×2048, 160³,
+192²×128) padding costs its index map, 0–2 %, so they stay unpadded.
+
 
 **Decision (2026-11-01).** Real transforms (r2c, c2r, all real-to-real kinds including halfcomplex), a
 KernelAbstractions GPU path (complex; Metal and CUDA tuned), a trimmed C library (`libfftl`, all CPU
