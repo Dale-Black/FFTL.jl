@@ -4,8 +4,8 @@
 
 - On Apple GPUs, multi-dimensional plans of 24 to 40 MB (half to 5/6 of the system level cache on
   an M1 Max) with a power-of-two stride pad their intermediate arrays. Their time no longer
-  depends on where the arrays lie in memory: 2048² `Float32` took 564–903 µs depending on the
-  placement, now 595–617 µs.
+  depends on where the arrays lie in memory: 2048² `Float32` took up to 892 µs depending on the
+  placement (mean 634 µs), now at most 605 µs (mean 595 µs).
 
 - `cpu_features = "baseline"` leaves out `FCADD`/`FCMLA` on Apple silicon too, so the kernels
   compile for any target, `generic` and WebAssembly included (#75). Code compiled for `apple-m1`
