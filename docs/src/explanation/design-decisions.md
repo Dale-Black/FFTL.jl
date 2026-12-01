@@ -719,6 +719,13 @@ runs, main against the change, median of three processes): 128³ 0.84, 2^22 0.96
 lie: its last pass (power-of-two stride) takes 148 to 282 µs depending on the address of the
 array it reads, with the same kernel, so the order of allocation decides it on either version.
 
+**Status of `lines`.** Experimental. Unlike the scratch array, which the vendor FFTs offer too
+(a work area set by the caller), no FFT library we know has this form: FFTW and cuFFT express
+boxes of lines through batches and strides, one plan per box, and not a periodic wrap. Before it
+is stable the CPU plans should take the same keyword, so that one interface serves both, and
+its use in the NFFT should show that the form fits. Each selection compiles its own kernels, which
+suits fixed selections (one per plan) and not selections that change from call to call.
+
 **Not done.** `lines` works with complex plans along one dimension; real and real-to-real plans
 and in-place transforms (`mul!(x, p, x)`) are not covered. The r2r plans keep their own buffers.
 

@@ -7,7 +7,7 @@
   allocates no device memory for intermediate results. Each call passes a scratch array,
   `mul!(y, p, x, scratch)`, of at least `FFTL.scratch_size(p)` elements; plans that never run at
   the same time can share it.
-- GPU plans over selected lines: `lines = (r_1, …)` with `region = d` transforms only the lines
+- GPU plans over selected lines (experimental): `lines = (r_1, …)` with `region = d` transforms only the lines
   whose indices in the other dimensions lie in the given ranges (`Colon()`, a range, or a pair of
   ranges for a periodic wrap) and leaves the rest of the output unchanged.
 - A chain of GPU passes keeps its intermediate results in the output array where they have the

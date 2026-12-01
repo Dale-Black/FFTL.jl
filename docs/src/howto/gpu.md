@@ -82,6 +82,9 @@ and a complex scratch array.
 
 ## Transforming selected lines
 
+!!! warning "Experimental"
+    The `lines` keyword may still change, and the CPU plans do not take it yet.
+
 `lines` restricts a plan along one dimension to the lines whose indices in the other
 dimensions lie in given ranges. Each other dimension takes `Colon()`, a range, or a pair of
 ranges for a periodic wrap. A pruned three-dimensional transform, for example of an oversampled

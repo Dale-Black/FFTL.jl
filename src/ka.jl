@@ -20,7 +20,8 @@ passes a scratch array, `mul!(y, p, x, scratch)`, with at least [`scratch_size(p
 scratch_size) elements of type `Complex{T}`. Plans that never run at the same time can share one
 scratch array (for example a forward and a backward plan).
 
-`lines` restricts a plan along one dimension `d` (`region = d`) to some of its lines: one entry
+`lines` (experimental: the form may change, and the CPU plans do not take it yet) restricts a
+plan along one dimension `d` (`region = d`) to some of its lines: one entry
 per other dimension, in order, each `Colon()` (all), a `UnitRange` or a tuple of two
 `UnitRange`s (for example a periodic wrap `(1:a, n-b+1:n)`). `mul!(y, p, x)` transforms the
 lines whose indices lie in these ranges and leaves the other values of `y` unchanged. The cost
