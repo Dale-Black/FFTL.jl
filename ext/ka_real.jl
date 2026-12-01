@@ -381,14 +381,15 @@ mutable struct KARealPlan{T,N,B} <: AbstractFFTs.Plan{T}
   line::KAPlan                       # along region[1]: length n/2 (even n) or n (odd n)
   rest::Union{Nothing,KAPlan}        # the other dimensions, on the half spectrum
   w::Any                             # u_k = -i/2 exp(-2πik/n) (r2c) or i exp(2πik/n) (c2r), k = 0…n/2
-  bufs::Vector{Any}
+  bufs::Vector{Any}                  # z, Z (size of the line plan), hb (half spectrum); empty without own buffers
   backend::B
+  buffers::Bool
   pinv::AbstractFFTs.Plan
-  KARealPlan{T,N,B}(sz, region, σ, line, rest, w, bufs, backend) where {T,N,B} =
-    new{T,N,B}(sz, region, σ, line, rest, w, bufs, backend)
+  KARealPlan{T,N,B}(sz, region, σ, line, rest, w, bufs, backend, buffers = true) where {T,N,B} =
+    new{T,N,B}(sz, region, σ, line, rest, w, bufs, backend, buffers)
 end
 
-function KARealPlan(backend, ::Type{T}, sz::NTuple{N,Int}, σ::Int; region = 1:N) where {T,N}
+function KARealPlan(backend, ::Type{T}, sz::NTuple{N,Int}, σ::Int; region = 1:N, buffers = true) where {T,N}
   reg = FFTL.realregion(region, N)
   isempty(reg) && throw(ArgumentError("a real transform needs at least one dimension"))
   d1 = reg[1]; n = sz[d1]; h = n ÷ 2 + 1
@@ -404,14 +405,14 @@ function KARealPlan(backend, ::Type{T}, sz::NTuple{N,Int}, σ::Int; region = 1:N
   # (rpack, line.rhook == 9), else the kernels ka_r2co_pre!/post! around it
   # even n along dimension 1 whose half has no pass of its own (Rader, one-pass Bluestein): packing
   # and pair separation in that kernel (rpack :r2ce / :c2re), else ka_pack!/ka_r2c_post! around it
-  line = fuse ? KAPlan(backend, T, lsz, σ; region = d1:d1, rhook = σ, rtab = w) :
-         even ? KAPlan(backend, T, lsz, σ; region = d1:d1,
+  line = fuse ? KAPlan(backend, T, lsz, σ; region = d1:d1, rhook = σ, rtab = w, buffers) :
+         even ? KAPlan(backend, T, lsz, σ; region = d1:d1, buffers,
                        rpack = S1 ? (σ < 0 ? :r2ce : :c2re, 1, n, L, N) : nothing) :
-         KAPlan(backend, T, lsz, σ; region = S1 ? (1:1) : (2:2),
+         KAPlan(backend, T, lsz, σ; region = S1 ? (1:1) : (2:2), buffers,
                 rpack = (σ < 0 ? :r2c : :c2r, prod(sz[1:d1-1]; init = 1), n, L, N))
-  rest = length(reg) > 1 ? KAPlan(backend, T, hsz, σ; region = reg[2:end]) : nothing
-  bufs = Any[devzeros(backend, Complex{T}, lsz), devzeros(backend, Complex{T}, lsz), devzeros(backend, Complex{T}, hsz)]
-  KARealPlan{T,N,typeof(backend)}(sz, reg, σ, line, rest, w, bufs, backend)
+  rest = length(reg) > 1 ? KAPlan(backend, T, hsz, σ; region = reg[2:end], buffers) : nothing
+  bufs = buffers ? Any[devzeros(backend, Complex{T}, lsz), devzeros(backend, Complex{T}, lsz), devzeros(backend, Complex{T}, hsz)] : Any[]
+  KARealPlan{T,N,typeof(backend)}(sz, reg, σ, line, rest, w, bufs, backend, buffers)
 end
 
 Base.size(p::KARealPlan) = p.σ < 0 ? p.sz : setdim(p.sz, p.region[1], p.sz[p.region[1]] ÷ 2 + 1)
@@ -420,53 +421,85 @@ AbstractFFTs.output_size(p::KARealPlan) = p.σ < 0 ? setdim(p.sz, p.region[1], p
 Base.show(io::IO, p::KARealPlan{T}) where {T} =
   print(io, "FFTL KernelAbstractions ", p.σ < 0 ? "r2c" : "c2r", " plan: ", T, " ", join(p.sz, "×"), ", dims ", Tuple(p.region))
 
+# Scratch of a plan without own buffers: hb (live while the line plan and the rest plan run), then
+# z, Z and the line plan's scratch, which the rest plan's scratch overlaps (they never run at once).
+# The line plan uses z and Z unless it packs real lines itself (rhook ≠ 0).
+real_lens(p::KARealPlan) =
+  (p.rest === nothing ? 0 : prod(size(p.rest)), p.line.rhook == 0 ? prod(size(p.line)) : 0)
+function FFTL.scratch_size(p::KARealPlan)
+  p.buffers && return 0
+  nh, nz = real_lens(p)
+  nh + max(2nz + FFTL.scratch_size(p.line), p.rest === nothing ? 0 : FFTL.scratch_size(p.rest))
+end
+
+function real_scratch(p::KARealPlan{T}, scratch) where {T}
+  eltype(scratch) === Complex{T} || throw(ArgumentError("scratch must have element type Complex{$T}"))
+  ns = FFTL.scratch_size(p)
+  length(scratch) >= ns || throw(DimensionMismatch("scratch has $(length(scratch)) elements, the plan needs $ns"))
+  v = vec(scratch); nh, nz = real_lens(p)
+  part(off, len) = view(v, off+1:off+len)
+  hb = p.rest === nothing ? nothing : reshape(part(0, nh), size(p.rest))
+  z = nz == 0 ? nothing : reshape(part(nh, nz), size(p.line))
+  Z = nz == 0 ? nothing : reshape(part(nh + nz, nz), size(p.line))
+  nl = FFTL.scratch_size(p.line)
+  sl = scratch_views(p.line, part(nh + 2nz, nl))
+  sr = p.rest === nothing ? nothing : scratch_views(p.rest, part(nh, length(v) - nh))
+  z, Z, hb, sl, sr
+end
+
 function LinearAlgebra.mul!(y::AbstractArray, p::KARealPlan{T}, x::AbstractArray) where {T}
+  p.buffers || throw(ArgumentError("the plan has no own buffers: pass a scratch array, mul!(y, p, x, scratch) (FFTL.scratch_size(p) elements)"))
+  real_mul!(y, p, x, p.bufs..., nothing, nothing)
+end
+LinearAlgebra.mul!(y::AbstractArray, p::KARealPlan{T}, x::AbstractArray, scratch::AbstractArray) where {T} =
+  p.buffers ? mul!(y, p, x) : real_mul!(y, p, x, real_scratch(p, scratch)...)
+
+function real_mul!(y, p::KARealPlan{T}, x, z, Z, hb, sl, sr) where {T}
   size(x) == size(p) && size(y) == AbstractFFTs.output_size(p) || throw(DimensionMismatch("plan for $(size(p)) → $(AbstractFFTs.output_size(p))"))
   be = p.backend; d1 = p.region[1]; n = p.sz[d1]; h = n ÷ 2 + 1
   S, outer = strides_around(p.sz, d1)
   even = iseven(n) && n > 2; M = n ÷ 2
-  z, Z, hb = p.bufs
   # z as the real array itself (line plans with rhook); raw CUDA steps take the real array and
   # reinterpret it themselves (ascomplex)
   asz(a, step) = eltype(a) === T && S == 1 ? (step[1] isa RawLaunch ? a : reinterpret(Complex{T}, a)) : nothing
   if p.σ < 0
     out = p.rest === nothing ? y : hb
     if p.line.rhook == 9
-      launch!(out, x, p.line)
+      launch!(out, x, p.line, sl)
     elseif p.line.rhook != 0
       xz = asz(x, first(p.line.steps))
       xz === nothing && (run!(ka_pack!, be, S * M * outer, z, x, S, M); xz = z)
-      launch!(out, xz, p.line)
+      launch!(out, xz, p.line, sl)
     elseif even
       run!(ka_pack!, be, S * M * outer, z, x, S, M)
-      launch!(Z, z, p.line)
+      launch!(Z, z, p.line, sl)
       run!(ka_r2c_post!, be, S * (M ÷ 2 + 1) * outer, out, Z, p.w, S, M)
     else
       L = S * outer; P = cld(L, 2)
       run!(ka_r2co_pre!, be, P * n, z, x, S, n, L, P)
-      launch!(Z, z, p.line)
+      launch!(Z, z, p.line, sl)
       run!(ka_r2co_post!, be, P * h, out, Z, S, n, h, L, P)
     end
-    p.rest === nothing || launch!(y, hb, p.rest)
+    p.rest === nothing || launch!(y, hb, p.rest, sr)
   else
     src = x
     if p.rest !== nothing
-      launch!(hb, x, p.rest); src = hb
+      launch!(hb, x, p.rest, sr); src = hb
     end
     if p.line.rhook == 9
-      launch!(y, src, p.line)
+      launch!(y, src, p.line, sl)
     elseif p.line.rhook != 0
       yz = asz(y, last(p.line.steps))
-      launch!(yz === nothing ? z : yz, src, p.line)
+      launch!(yz === nothing ? z : yz, src, p.line, sl)
       yz === nothing && run!(ka_unpack!, be, S * M * outer, y, z, S, M)
     elseif even
       run!(ka_c2r_pre!, be, S * (M ÷ 2 + 1) * outer, Z, src, p.w, S, M)
-      launch!(z, Z, p.line)
+      launch!(z, Z, p.line, sl)
       run!(ka_unpack!, be, S * M * outer, y, z, S, M)
     else
       L = S * outer; P = cld(L, 2)
       run!(ka_c2ro_pre!, be, P * n, Z, src, S, n, h, L, P)
-      launch!(z, Z, p.line)
+      launch!(z, Z, p.line, sl)
       run!(ka_c2ro_post!, be, P * n, y, z, S, n, L, P)
     end
   end
@@ -477,7 +510,7 @@ Base.:*(p::KARealPlan{T}, x::AbstractArray) where {T} =
   mul!(similar(x, p.σ < 0 ? Complex{T} : T, AbstractFFTs.output_size(p)), p, x)
 
 AbstractFFTs.plan_inv(p::KARealPlan{T}) where {T} =
-  AbstractFFTs.ScaledPlan(KARealPlan(p.backend, T, p.sz, -p.σ; region = p.region),
+  AbstractFFTs.ScaledPlan(KARealPlan(p.backend, T, p.sz, -p.σ; region = p.region, buffers = p.buffers),
                           AbstractFFTs.normalization(T, p.sz, p.region))
 
 """
@@ -773,9 +806,9 @@ function AbstractFFTs.plan_inv(p::KAR2RPlan{T}) where {T}
   AbstractFFTs.ScaledPlan(KAR2RPlan(p.backend, T, p.sz, map(FFTL.inverse_kind, p.kinds), p.region), inv(T(s)))
 end
 
-FFTL.plan_ka_rfft(backend, ::Type{T}, dims::Tuple; region = 1:length(dims)) where {T<:FFTL.FFTLFloat} =
-  KARealPlan(backend, T, Tuple(Int.(dims)), -1; region)
-FFTL.plan_ka_brfft(backend, ::Type{T}, dims::Tuple; region = 1:length(dims)) where {T<:FFTL.FFTLFloat} =
-  KARealPlan(backend, T, Tuple(Int.(dims)), 1; region)
+FFTL.plan_ka_rfft(backend, ::Type{T}, dims::Tuple; region = 1:length(dims), buffers = true) where {T<:FFTL.FFTLFloat} =
+  KARealPlan(backend, T, Tuple(Int.(dims)), -1; region, buffers)
+FFTL.plan_ka_brfft(backend, ::Type{T}, dims::Tuple; region = 1:length(dims), buffers = true) where {T<:FFTL.FFTLFloat} =
+  KARealPlan(backend, T, Tuple(Int.(dims)), 1; region, buffers)
 FFTL.plan_ka_r2r(backend, ::Type{T}, dims::Tuple, kinds; region = 1:length(dims)) where {T<:FFTL.FFTLFloat} =
   KAR2RPlan(backend, T, Tuple(Int.(dims)), kinds, region)

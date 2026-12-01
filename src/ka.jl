@@ -7,25 +7,42 @@
 @inline cconst(::Type{Complex{T}}, re, im) where {T} = Complex{T}(re, im)
 
 """
-    plan_ka(backend, T, dims, σ; region = 1:length(dims), gmax = 64, radices = nothing)
+    plan_ka(backend, T, dims, σ; region = 1:length(dims), gmax = 64, radices = nothing, buffers = true)
 
 DFT plan (σ = -1 forward, +1 unnormalised backward) for arrays of size `dims` with element type
 `Complex{T}` on a KernelAbstractions `backend` (Metal, CUDA, ROCm, oneAPI, CPU), along the
 dimensions `region`. Requires `using KernelAbstractions`; with a GPU package loaded,
 `FFTL.plan_fft(x)` etc. return these plans for GPU arrays. Apply with `p * x` or `mul!(y, p, x)`
 (`y !== x`); kernels are queued on the backend without synchronization.
+
+With `buffers = false` the plan allocates no device memory for intermediate results: each call
+passes a scratch array, `mul!(y, p, x, scratch)`, with at least [`scratch_size(p)`](@ref
+scratch_size) elements of type `Complex{T}`. Plans that never run at the same time can share one
+scratch array (for example a forward and a backward plan).
 """
 function plan_ka end
 
 """
-    plan_ka_rfft(backend, T, dims; region = 1:length(dims))
-    plan_ka_brfft(backend, T, dims; region = 1:length(dims))
+    scratch_size(p)
+
+Number of `Complex{T}` elements of the scratch array that a GPU plan made with `buffers = false`
+needs per call (`mul!(y, p, x, scratch)`); 0 for plans with their own buffers. Any dense device
+array of that element type with at least this many elements will do; its contents are
+overwritten.
+"""
+function scratch_size end
+
+"""
+    plan_ka_rfft(backend, T, dims; region = 1:length(dims), buffers = true)
+    plan_ka_brfft(backend, T, dims; region = 1:length(dims), buffers = true)
     plan_ka_r2r(backend, T, dims, kinds; region = 1:length(dims))
 
 Real-input forward DFT (half spectrum along `region[1]`), its unnormalised inverse (`dims` is
 the size of the real array in both) and real-to-real transforms (one `R2RKind` per dimension) on
 a KernelAbstractions `backend`. Requires `using KernelAbstractions`; with a GPU package loaded,
 `FFTL.plan_rfft`, `plan_brfft`, `plan_irfft` and `plan_r2r` return these plans for GPU arrays.
+`buffers = false` works as for [`plan_ka`](@ref) (r2c and c2r plans): the scratch array has
+element type `Complex{T}`.
 """
 function plan_ka_rfft end
 function plan_ka_brfft end

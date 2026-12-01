@@ -1124,9 +1124,11 @@ mutable struct KAPlan{T,N,B} <: AbstractFFTs.Plan{Complex{T}}
   backend::B
   gmax::Int
   rhook::Int                    # real-transform hook in use (see pass_kernel), 0 for complex plans; 9: rpack
+  layout::Vector{Tuple{Symbol,Int,Int}}   # (buffer, offset, length) in a caller's scratch vector
+  buffers::Bool                 # false: no own buffers, the steps name them and each call passes a scratch
   pinv::AbstractFFTs.Plan       # set by AbstractFFTs.inv on first use
-  KAPlan{T,N,B}(sz, region, σ, radices, steps, bufs, backend, gmax, rhook = 0) where {T,N,B} =
-    new{T,N,B}(sz, region, σ, radices, steps, bufs, backend, gmax, rhook)
+  KAPlan{T,N,B}(sz, region, σ, radices, steps, bufs, backend, gmax, rhook = 0, layout = Tuple{Symbol,Int,Int}[], buffers = true) where {T,N,B} =
+    new{T,N,B}(sz, region, σ, radices, steps, bufs, backend, gmax, rhook, layout, buffers)
 end
 
 # DFT along the dimensions `region` of an array of size `dims` (column major). The buffers :a
@@ -1144,12 +1146,13 @@ plan_gmax(backend, dims) =
   nameof(typeof(backend)) === :CUDABackend && length(dims) == 1 && 2^13 <= dims[1] <= 2^18 ? 8 : 64
 
 function KAPlan(backend, ::Type{T}, dims::NTuple{D,Int}, σ; region = 1:D, radices = nothing, gmax = plan_gmax(backend, dims), rhook = 0, rtab = nothing, xreal = false, blueG = nothing, rpack = nothing,
+                buffers = true,
                 lim = device_limits(backend, T),   # override: hardware limits (rule tuning)
                 pad = default_pad(dims, region, T, device_profile(backend), lim)) where {T,D}
   region = FFTL.normregion(region, D)
   all(>=(1), dims) || throw(ArgumentError("array size must be positive"))
   filter!(d -> dims[d] > 1, region)          # a DFT of length 1 is the identity
-  isempty(region) && return KAPlan{T,D,typeof(backend)}(dims, region, σ, Vector{Int}[], Any[], Dict{Symbol,Any}(), backend, gmax)
+  isempty(region) && return KAPlan{T,D,typeof(backend)}(dims, region, σ, Vector{Int}[], Any[], Dict{Symbol,Any}(), backend, gmax, 0, Tuple{Symbol,Int,Int}[], buffers)
   prof = device_profile(backend)
   specs = Any[]; rsall = Vector{Int}[]
   dummy = KA.allocate(backend, Complex{T}, 1)
@@ -1275,6 +1278,20 @@ function KAPlan(backend, ::Type{T}, dims::NTuple{D,Int}, σ; region = 1:D, radic
   padded = [pad > 0 && specs[i].dst in (:a, :b) && (bigstride(specs[i]) || bigstride(specs[i+1])) for i in 1:length(specs)-1]
   push!(padded, false)
   lay(p) = p ? (dims[1], pad) : (1, 0)
+  # y holds intermediate results too, where they are complex values of the plain layout: going
+  # backwards from y, each array-sized intermediate takes y unless its reader writes y (then :a);
+  # padded ones alternate between :a and :b. A chain of passes then needs one buffer, not two.
+  if rhook == 0 && all(sp -> get(sp, :rpack, nothing) === nothing && !get(sp, :xreal, false), specs)
+    nxt = :y
+    for i in length(specs)-1:-1:1
+      v = specs[i].dst
+      if v in (:a, :b)
+        v = padded[i] ? (nxt === :a ? :b : :a) : (nxt === :y ? :a : :y)
+        specs[i] = merge(specs[i], (dst = v,)); specs[i+1] = merge(specs[i+1], (src = v,))
+      end
+      nxt = v
+    end
+  end
   # CUDA launches every pass as a raw kernel compiled here: a call costs about the bare CUDA.jl
   # launch, the KernelAbstractions path about 2 µs more per pass (A6000, small transforms)
   raw = nameof(typeof(backend)) === :CUDABackend
@@ -1318,7 +1335,7 @@ function KAPlan(backend, ::Type{T}, dims::NTuple{D,Int}, σ; region = 1:D, radic
         rD = cu.CuArray{T,nd}(undef, ntuple(zero, nd)); dD = cu.CuArray{Complex{T},nd}(undef, ntuple(zero, nd))
       end
       ya = sp.dst === :y ? ((get(sp, :post, false) && get(sp, :rh, 0) >= 2) || pkm in (:dct2, :dst2, :c2r, :c2re, :dct2e, :dst2e) ? rD : dD) : d1
-      xa = sp.src === :x ? ((get(sp, :pre, false) && get(sp, :rh, 0) >= 2) || get(sp, :xreal, false) || pkm in (:r2c, :dct2, :dst2, :r2ce, :dct2e, :dst2e) ? rD : dD) : d1
+      xa = sp.src === :y ? dD : sp.src === :x ? ((get(sp, :pre, false) && get(sp, :rh, 0) >= 2) || get(sp, :xreal, false) || pkm in (:r2c, :dct2, :dst2, :r2ce, :dct2e, :dst2e) ? rD : dD) : d1
       kk = Base.invokelatest(dcc, k, ya, xa, tw, tw, tw, bytes, bytes > 0 ? 0 : W)
       push!(steps, (RawLaunch(kk, W, groups, bytes, (ya, xa, tw, sp.cin, sp.cout), cu), groups * W, tw, sp.cin, sp.cout, sp.src, sp.dst))
     else
@@ -1328,13 +1345,20 @@ function KAPlan(backend, ::Type{T}, dims::NTuple{D,Int}, σ; region = 1:D, radic
   end
   n = prod(dims)
   used = Set(x for st in steps for x in st[6:7])
+  layout = Tuple{Symbol,Int,Int}[]; off = 0
+  for b in (:a, :b, :c, :d)
+    b in used || continue
+    len = b in (:a, :b) ? n + pad * (n ÷ dims[1]) : scratch
+    push!(layout, (b, off, len)); off += len
+  end
   bufs = Dict{Symbol,Any}()
-  for b in (:a, :b); b in used && (bufs[b] = KA.allocate(backend, Complex{T}, n + pad * (n ÷ dims[1]))); end
-  for b in (:c, :d); b in used && (bufs[b] = KA.allocate(backend, Complex{T}, scratch)); end
-  # the steps hold their scratch arrays themselves (:x and :y stay names of the call's arrays)
-  res(b) = b === :x || b === :y ? b : bufs[b]
-  steps = Any[(st[1:5]..., res(st[6]), res(st[7])) for st in steps]
-  KAPlan{T,D,typeof(backend)}(dims, region, σ, rsall, steps, bufs, backend, gmax, rhook)
+  if buffers
+    for (b, _, len) in layout; bufs[b] = KA.allocate(backend, Complex{T}, len); end
+    # the steps hold their scratch arrays themselves (:x and :y stay names of the call's arrays)
+    res(b) = b === :x || b === :y ? b : bufs[b]
+    steps = Any[(st[1:5]..., res(st[6]), res(st[7])) for st in steps]
+  end
+  KAPlan{T,D,typeof(backend)}(dims, region, σ, rsall, steps, bufs, backend, gmax, rhook, layout, buffers)
 end
 
 # Passes with the element-wise hooks 4–7 hold more values per thread. Metal allows only 448 threads
@@ -1400,18 +1424,35 @@ function launch_raw!(r::RawLaunch{K,F,A,B}, y, x, tw, cin, cout) where {K,F,A,B}
   return
 end
 
-function launch!(y, x, P::KAPlan)
+# `sc`: the plan's buffers as a NamedTuple of scratch views (plans without own buffers)
+function launch!(y, x, P::KAPlan, sc = nothing)
   isempty(P.steps) && return copyto!(y, x)
+  P.buffers || sc !== nothing || throw(ArgumentError("the plan has no own buffers: pass a scratch array, mul!(y, p, x, scratch) (FFTL.scratch_size(p) elements)"))
   for st in P.steps
-    run_step!(st, y, x)
+    run_step!(st, y, x, sc)
   end
   y
 end
 
+# the plan's buffers as views of `scratch` (any dense array of Complex{T}; at least
+# scratch_size(p) elements)
+function scratch_views(P::KAPlan{T}, scratch) where {T}
+  P.buffers && return nothing
+  eltype(scratch) === Complex{T} || throw(ArgumentError("scratch must have element type Complex{$T}"))
+  n = FFTL.scratch_size(P)
+  length(scratch) >= n || throw(DimensionMismatch("scratch has $(length(scratch)) elements, the plan needs $n"))
+  v = vec(scratch)
+  NamedTuple{Tuple(first.(P.layout))}(Tuple(view(v, off+1:off+len) for (_, off, len) in P.layout))
+end
+
+FFTL.scratch_size(P::KAPlan) = P.buffers ? 0 : sum(l[3] for l in P.layout; init = 0)
+
+buffer(b, y, x, sc) = b === :x ? x : b === :y ? y : b isa Symbol ? getfield(sc, b) : b
+
 # a function barrier per step: the step's tuple type is concrete here
-function run_step!((kern, nd, tw, cin, cout, src, dst), y, x)
-  s = src === :x ? x : src === :y ? y : src
-  d = dst === :x ? x : dst === :y ? y : dst
+function run_step!((kern, nd, tw, cin, cout, src, dst), y, x, sc = nothing)
+  s = buffer(src, y, x, sc)
+  d = buffer(dst, y, x, sc)
   if kern isa RawLaunch
     launch_raw!(kern, d, s, tw, cin, cout)
   else
@@ -1440,11 +1481,17 @@ function LinearAlgebra.mul!(y::AbstractArray{Complex{T}}, p::KAPlan{T}, x::Abstr
   launch!(y, x, p)
 end
 
+function LinearAlgebra.mul!(y::AbstractArray{Complex{T}}, p::KAPlan{T}, x::AbstractArray{Complex{T}}, scratch::AbstractArray) where {T}
+  size(x) == p.sz && size(y) == p.sz || throw(DimensionMismatch("plan for $(p.sz), arrays $(size(x)), $(size(y))"))
+  y === x && throw(ArgumentError("in-place transforms are not supported: y and x must differ"))
+  launch!(y, x, p, scratch_views(p, scratch))
+end
+
 Base.:*(p::KAPlan{T}, x::AbstractArray{Complex{T}}) where {T} = mul!(similar(x), p, x)
 Base.:*(p::KAPlan{T}, x::AbstractArray{<:Number}) where {T} = p * Complex{T}.(x)
 
 function AbstractFFTs.plan_inv(p::KAPlan{T}) where {T}
-  AbstractFFTs.ScaledPlan(KAPlan(p.backend, T, p.sz, -p.σ; region = p.region, gmax = p.gmax),
+  AbstractFFTs.ScaledPlan(KAPlan(p.backend, T, p.sz, -p.σ; region = p.region, gmax = p.gmax, buffers = p.buffers),
                           AbstractFFTs.normalization(T, p.sz, p.region))
 end
 

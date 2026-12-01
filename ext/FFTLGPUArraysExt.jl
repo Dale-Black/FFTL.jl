@@ -16,12 +16,12 @@ end
 
 # real transforms: dims of the real array; T the real element type
 rdims(sz, d, n) = ntuple(i -> i == d ? n : sz[i], length(sz))
-FFTL.plan_rfft(x::AbstractGPUArray, region = 1:ndims(x); threads = nothing) =
-  FFTL.plan_ka_rfft(get_backend(x), FFTL.realtype(x), size(x); region)
-FFTL.plan_brfft(X::AbstractGPUArray, d::Integer, region = 1:ndims(X); threads = nothing) =
-  FFTL.plan_ka_brfft(get_backend(X), FFTL.realtype(X), rdims(size(X), first(region), Int(d)); region)
-function FFTL.plan_irfft(X::AbstractGPUArray, d::Integer, region = 1:ndims(X); threads = nothing)
-  p = FFTL.plan_brfft(X, d, region)
+FFTL.plan_rfft(x::AbstractGPUArray, region = 1:ndims(x); threads = nothing, kw...) =
+  FFTL.plan_ka_rfft(get_backend(x), FFTL.realtype(x), size(x); region, kw...)
+FFTL.plan_brfft(X::AbstractGPUArray, d::Integer, region = 1:ndims(X); threads = nothing, kw...) =
+  FFTL.plan_ka_brfft(get_backend(X), FFTL.realtype(X), rdims(size(X), first(region), Int(d)); region, kw...)
+function FFTL.plan_irfft(X::AbstractGPUArray, d::Integer, region = 1:ndims(X); threads = nothing, kw...)
+  p = FFTL.plan_brfft(X, d, region; kw...)
   AbstractFFTs.ScaledPlan(p, AbstractFFTs.normalization(FFTL.realtype(X), AbstractFFTs.output_size(p), region))
 end
 function FFTL.plan_r2r(x::AbstractGPUArray, kinds, region = 1:ndims(x); threads = nothing)

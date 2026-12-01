@@ -29,6 +29,34 @@ using KernelAbstractions
     y = FFTL.plan_ka(be, T, dims, -1; region = length(dims):length(dims)) * x; KernelAbstractions.synchronize(be)
     @test relerr(y, dftn(x, length(dims):length(dims))) < tol(T)
   end
+  # plans without own buffers: one scratch array, larger than needed and poisoned, shared by a
+  # forward and a backward plan; y holds intermediate results (one buffer for a chain of passes)
+  for (dims, region) in (((2^13,), 1:1), ((47,), 1:1), ((12, 10), 1:2), ((16, 9, 5), 1:3), ((6, 7, 8), 2:3))
+    x = rand(Complex{T}, dims)
+    pf = FFTL.plan_ka(be, T, dims, -1; region, buffers = false)
+    pb = FFTL.plan_ka(be, T, dims, 1; region, buffers = false)
+    @test isempty(pf.bufs) && FFTL.scratch_size(pf) > 0
+    @test FFTL.scratch_size(FFTL.plan_ka(be, T, dims, -1; region)) == 0
+    sc = fill(Complex{T}(NaN), max(FFTL.scratch_size(pf), FFTL.scratch_size(pb)) + 5)
+    y = similar(x); mul!(y, pf, x, sc)
+    z = similar(x); mul!(z, pb, y, sc); KernelAbstractions.synchronize(be)
+    @test relerr(y, dftn(x, region)) < tol(T)
+    @test relerr(z, prod(dims[d] for d in region) .* x) < tol(T)
+    @test_throws ArgumentError mul!(y, pf, x)
+    @test_throws DimensionMismatch mul!(y, pf, x, sc[1:FFTL.scratch_size(pf)-1])
+  end
+  @test length(FFTL.plan_ka(be, T, (16, 9, 5), -1).bufs) == 1
+  # r2c and c2r without own buffers, one scratch for both
+  for (dims, region) in (((1000,), 1:1), ((37,), 1:1), ((16, 30), 1:2), ((15, 8), 1:2), ((8, 47, 5), 2:3))
+    x = rand(T, dims)
+    pf = FFTL.plan_ka_rfft(be, T, dims; region, buffers = false)
+    pb = FFTL.plan_ka_brfft(be, T, dims; region, buffers = false)
+    sc = fill(Complex{T}(NaN), max(FFTL.scratch_size(pf), FFTL.scratch_size(pb)))
+    Y = zeros(Complex{T}, AbstractFFTs.output_size(pf)); mul!(Y, pf, x, sc)
+    z = similar(x); mul!(z, pb, Y, sc); KernelAbstractions.synchronize(be)
+    @test relerr(Y, FFTL.rfft(x, region)) < tol(T)
+    @test relerr(z, prod(dims[d] for d in region) .* x) < tol(T)
+  end
   p = FFTL.plan_ka(be, T, (8,), -1)
   @test_throws DimensionMismatch mul!(zeros(Complex{T}, 8), p, zeros(Complex{T}, 4))
   x = rand(Complex{T}, 8)
