@@ -672,6 +672,65 @@ transforms along other dimensions, and multi-pass lines, keep their pack and pos
 Multi-dimensional small cases are bound by the device, not by launches: REDFT10 37×37 runs two Rader
 passes, 11.7 µs against 7.0 µs.
 
+## GPU: scratch passed per call, and plans over selected lines
+
+**Decision (2026-12-01).** GPU plans serve as the FFT of a GPU NFFT, which needs two things
+the vendor FFTs offer and FFTL's plans did not:
+
+- **Less device memory.** A chain of passes keeps its intermediate results in the output array
+  where they have the plain layout; going backwards from the output, each intermediate takes the
+  output array unless the pass reading it writes the output, and then one buffer. A plan holds
+  one buffer of the array's size instead of two (padded intermediates on Apple GPUs keep two).
+  With `buffers = false` a plan holds none: the caller passes a scratch array per call
+  (`mul!(y, p, x, scratch)`, at least `scratch_size(p)` elements), so a forward and a backward
+  plan, or the r2c, c2r and complex plans of one real NFFT, share one array. An r2c or c2r plan
+  lays out its half-spectrum buffer, its two line buffers and its inner plans' scratch in that
+  array; the inner plans that never run at the same time overlap.
+- **Selected lines.** A plan along one dimension takes `lines`, the index ranges in the other
+  dimensions (a periodic wrap is a pair of ranges). The passes run on the compact array of the
+  selected lines; only the first pass reads `x` and the last writes `y` through a map from the
+  compact to the full index. The map is a type parameter of the generated kernels: per group of
+  dimensions a remainder and a quotient by a constant and one comparison per wrapped range, in
+  the same place as the index map of the padded layout. Consecutive whole dimensions form one
+  group. The selection logic stays with the caller (as with the CPU's pass plans on views); a plan
+  over all lines is the plain plan.
+
+**Why.** For an oversampled grid of size 2N in each dimension whose nonzero values lie in a box of
+size N, the NFFT transforms one quarter of the lines along its first dimension and half along the
+second. Without selected lines a GPU plan transformed the whole grid. Without shared scratch an
+NFFT plan held 2.3–3.1 times the device memory of one on the vendor FFT.
+
+Measurements on the Apple M1 Max GPU, `Float32`, median of 15 samples:
+
+| case | µs |
+|---|---|
+| 256³ along dim 1, all lines / a quarter (box of 128 in dims 2, 3) / the same quarter as a contiguous array | 755 / 163 / 172 |
+| 256³ along dim 2, all lines / half / contiguous | 745 / 383 / 378 |
+| 256³ along dim 3 (two passes), all lines / half / contiguous | 1485 / 770 / 757 |
+| 3-D pruned (dims 1, 2 on quarter and half, dim 3 full) / full 3-D, 128³ · 256³ · 512³ · 128³×8 | 0.78 · 0.69 · 0.69 · 0.70 |
+
+The map costs nothing measurable. What remains is the full pass along the last dimension, which
+takes two passes at this size; transforming that dimension first, on a quarter of the lines,
+would bring the sum to about half of the full transform.
+
+Keeping intermediates in the output array changed the full transforms on the M1 Max (interleaved
+runs, main against the change, median of three processes): 128³ 0.84, 2^22 0.96, 2^20, 512²,
+4096², 64³, 256³ and 128³×8 0.99–1.00, 2048² 1.07. The 2048² case depends on where the buffers
+lie: its last pass (power-of-two stride) takes 148 to 282 µs depending on the address of the
+array it reads, with the same kernel, so the order of allocation decides it on either version.
+The padded intermediates from half the system level cache on (next section) remove that.
+
+**Status of `lines`.** Experimental. Unlike the scratch array, which the vendor FFTs offer too
+(a work area set by the caller), no FFT library we know has this form: FFTW and cuFFT express
+boxes of lines through batches and strides, one plan per box, and not a periodic wrap. Before it
+is stable the CPU plans should take the same keyword, so that one interface serves both, and
+its use in the NFFT should show that the form fits. Each selection compiles its own kernels, which
+suits fixed selections (one per plan) and not selections that change from call to call.
+
+**Not done.** `lines` works with complex plans along one dimension; real and real-to-real plans
+and in-place transforms (`mul!(x, p, x)`) are not covered. The r2r plans keep their own buffers.
+
+## Scope
 ## GPU: padded intermediates from half the system level cache (Apple)
 
 **Decision (2026-12-01).** On Apple GPUs the intermediate arrays of a multi-dimensional plan use

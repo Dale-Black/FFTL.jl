@@ -2,11 +2,20 @@
 
 ## Unreleased
 
+- GPU plans without own buffers: `buffers = false` in `plan_ka`, `plan_fft`, `plan_bfft`,
+  `plan_rfft`, `plan_brfft` (and the `plan_ka_*` forms of the real ones) makes a plan that
+  allocates no device memory for intermediate results. Each call passes a scratch array,
+  `mul!(y, p, x, scratch)`, of at least `FFTL.scratch_size(p)` elements; plans that never run at
+  the same time can share it.
+- GPU plans over selected lines (experimental): `lines = (r_1, …)` with `region = d` transforms only the lines
+  whose indices in the other dimensions lie in the given ranges (`Colon()`, a range, or a pair of
+  ranges for a periodic wrap) and leaves the rest of the output unchanged.
+- A chain of GPU passes keeps its intermediate results in the output array where they have the
+  plain layout, so a plan holds one buffer of the array's size instead of two.
 - On Apple GPUs, multi-dimensional plans of 24 to 40 MB (half to 5/6 of the system level cache on
   an M1 Max) with a power-of-two stride pad their intermediate arrays. Their time no longer
   depends on where the arrays lie in memory: 2048² `Float32` took up to 892 µs depending on the
   placement (mean 634 µs), now at most 605 µs (mean 595 µs).
-
 - `cpu_features = "baseline"` leaves out `FCADD`/`FCMLA` on Apple silicon too, so the kernels
   compile for any target, `generic` and WebAssembly included (#75). Code compiled for `apple-m1`
   or later keeps `"host"`: without these instructions transforms take 1.2 to 2.4 times as long.
