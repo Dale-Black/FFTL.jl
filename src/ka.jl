@@ -7,7 +7,7 @@
 @inline cconst(::Type{Complex{T}}, re, im) where {T} = Complex{T}(re, im)
 
 """
-    plan_ka(backend, T, dims, σ; region = 1:length(dims), gmax = 64, radices = nothing, buffers = true)
+    plan_ka(backend, T, dims, σ; region = 1:length(dims), gmax = 64, radices = nothing, buffers = true, lines = nothing)
 
 DFT plan (σ = -1 forward, +1 unnormalised backward) for arrays of size `dims` with element type
 `Complex{T}` on a KernelAbstractions `backend` (Metal, CUDA, ROCm, oneAPI, CPU), along the
@@ -19,6 +19,12 @@ With `buffers = false` the plan allocates no device memory for intermediate resu
 passes a scratch array, `mul!(y, p, x, scratch)`, with at least [`scratch_size(p)`](@ref
 scratch_size) elements of type `Complex{T}`. Plans that never run at the same time can share one
 scratch array (for example a forward and a backward plan).
+
+`lines` restricts a plan along one dimension `d` (`region = d`) to some of its lines: one entry
+per other dimension, in order, each `Colon()` (all), a `UnitRange` or a tuple of two
+`UnitRange`s (for example a periodic wrap `(1:a, n-b+1:n)`). `mul!(y, p, x)` transforms the
+lines whose indices lie in these ranges and leaves the other values of `y` unchanged. The cost
+is that of the selected lines.
 """
 function plan_ka end
 
