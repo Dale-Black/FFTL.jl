@@ -25,7 +25,9 @@ Rd = FFTL.rfft(MtlArray(randn(Float32, 1024, 1024)))
   host waits for them. For timing, call `KernelAbstractions.synchronize(backend)` before reading
   the clock.
 - **Threads are ignored.** The device runs the parallelism.
-- **Plans cost memory.** A plan holds about two buffers of the array's size on the device.
+- **Plans cost memory.** A plan holds one or two buffers of the array's size on the device
+  (two where the intermediate results use the padded layout, on Apple GPUs beyond the system
+  level cache). Plans made with `buffers = false` hold none, see below.
 - **Plans compile.** Making a plan for a new size generates and compiles its kernels. Make plans
   once and keep them, as on the CPU.
 - **Element types.** `Float32` and `Float64` where the device supports `Float64`. Complex
@@ -59,6 +61,48 @@ size, from faster to several times slower.
 
 Other GPUs run through the same code. They are not tuned, and AMD and Intel GPUs have not been
 tested.
+
+## Sharing one scratch array between plans
+
+With `buffers = false` a plan allocates no device memory for intermediate results. Each call
+passes a scratch array instead, and plans that never run at the same time can share it:
+
+```julia
+pf = FFTL.plan_fft(xd; buffers = false)
+pb = FFTL.plan_bfft(xd; buffers = false)
+scratch = similar(xd, max(FFTL.scratch_size(pf), FFTL.scratch_size(pb)))
+mul!(yd, pf, xd, scratch)
+mul!(xd, pb, yd, scratch)
+```
+
+The scratch array is any dense device array of element type `Complex{T}` with at least
+`FFTL.scratch_size(p)` elements, also a larger one that holds other data between the calls. r2c
+and c2r plans (`plan_rfft`, `plan_brfft`, `plan_ka_rfft`, `plan_ka_brfft`) take the same keyword
+and a complex scratch array.
+
+## Transforming selected lines
+
+!!! warning "Experimental"
+    The `lines` keyword may still change, and the CPU plans do not take it yet.
+
+`lines` restricts a plan along one dimension to the lines whose indices in the other
+dimensions lie in given ranges. Each other dimension takes `Colon()`, a range, or a pair of
+ranges for a periodic wrap. A pruned three-dimensional transform, for example of an oversampled
+grid whose nonzero values lie in a box of half the size around the corners, transforms one
+quarter of the lines along the first dimension, half along the second and all along the
+third:
+
+```julia
+n = 256; k = 128; w = (1:k ÷ 2, n - k ÷ 2 + 1:n)
+p1 = FFTL.plan_fft(xd, 1; lines = (w, w))   # xd of size (n, n, n)
+p2 = FFTL.plan_fft(xd, 2; lines = (:, w))
+p3 = FFTL.plan_fft(xd, 3)
+mul!(t1, p1, xd); mul!(t2, p2, t1); mul!(yd, p3, t2)
+```
+
+The values of the output outside the selected lines stay as they were. The passes run on the
+selected lines only, at the speed of a contiguous array of their size. `lines` works with complex
+plans along one dimension.
 
 ## Making plans without a GPU array
 

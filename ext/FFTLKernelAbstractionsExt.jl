@@ -37,6 +37,64 @@ module Kernels
   import FFTL: fcadd90, fcadd270, ccmul, cconst
   # padded layout (n1, pad): logical index l at l + pad ⌊l / n1⌋
   @inline padmap(l, n1, pad) = l + pad * (l ÷ n1)
+  # selected lines of a full array (LineMap, see line_layout): the compact index l splits into
+  # one index per dimension group (count c, full size n, ranges (s1, l1), (s2, l2) zero-based);
+  # each maps into its ranges, the full index is the sum over groups with the full strides
+  struct LineMap{P} end
+  @generated function padmap(l, ::LineMap{P}, ::Nothing) where {P}
+    ex = Expr(:block, :(t = l), :(a = zero(Int32)))
+    stride = 1
+    for (g, (c, n, s1, l1, s2, l2)) in enumerate(P)
+      last = g == length(P)
+      push!(ex.args, last ? :(cg = t) : :(cg = t % $(Int32(c))))
+      last || push!(ex.args, :(t = t ÷ $(Int32(c))))
+      f = l2 == 0 ? (s1 == 0 ? :cg : :(cg + $(Int32(s1)))) :
+          :(ifelse(cg < $(Int32(l1)), cg + $(Int32(s1)), cg + $(Int32(s2 - l1))))
+      push!(ex.args, stride == 1 ? :(a += $f) : :(a += $(Int32(stride)) * $f))
+      stride *= n
+    end
+    push!(ex.args, :a)
+    :(@inbounds $ex)
+  end
+end
+
+# The lines of an array of size `dims` that a plan along dimension d transforms: `lines` has one
+# entry per other dimension (or one per dimension with Colon() at d), each Colon(), a UnitRange
+# or a tuple of two UnitRanges (a periodic wrap such as (1:a, n-b+1:n)). Returns the compact
+# size (each other dimension cut to its selected count) and the map from the compact linear
+# index to the full one (nothing when all lines are selected).
+function line_layout(dims::NTuple{D,Int}, d, lines) where {D}
+  lines isa Tuple || throw(ArgumentError("lines must be a tuple"))
+  sel = length(lines) == D - 1 ? Any[lines[1:d-1]..., Colon(), lines[d:end]...] :
+        length(lines) == D && lines[d] isa Colon ? Any[lines...] :
+        throw(ArgumentError("lines needs one entry per dimension other than $d (got $(length(lines)) for $D dimensions)"))
+  function ranges(r, n)
+    r isa Colon && return [(0, n)]
+    rs = r isa AbstractUnitRange ? [r] : r isa Tuple{AbstractUnitRange,AbstractUnitRange} ? [r...] :
+         throw(ArgumentError("lines: each entry must be Colon(), a UnitRange or a tuple of two UnitRanges, got $(typeof(r))"))
+    filter!(!isempty, rs)
+    all(q -> 1 <= first(q) && last(q) <= n, rs) || throw(ArgumentError("lines: range outside 1:$n"))
+    length(rs) == 2 && last(rs[1]) >= first(rs[2]) && throw(ArgumentError("lines: the two ranges must be increasing and disjoint"))
+    length(rs) == 2 && last(rs[1]) + 1 == first(rs[2]) && (rs = [first(rs[1]):last(rs[2])])
+    [(first(q) - 1, length(q)) for q in rs]
+  end
+  rg = [ranges(sel[k], dims[k]) for k in 1:D]
+  cnt = [sum(last, r; init = 0) for r in rg]
+  dimsc = ntuple(k -> cnt[k], D)
+  # consecutive whole dimensions are one group
+  groups = Tuple{Int,Int,Int,Int,Int,Int}[]
+  for k in 1:D
+    whole = rg[k] == [(0, dims[k])]
+    if whole && !isempty(groups) && groups[end][3:6] == (0, groups[end][2], 0, 0)
+      g = groups[end]; groups[end] = (g[1] * dims[k], g[2] * dims[k], 0, g[2] * dims[k], 0, 0)
+    else
+      r = rg[k]
+      push!(groups, length(r) == 2 ? (cnt[k], dims[k], r[1]..., r[2]...) :
+                    isempty(r) ? (0, dims[k], 0, 0, 0, 0) : (cnt[k], dims[k], r[1]..., 0, 0))
+    end
+  end
+  lm = length(groups) == 1 ? nothing : Kernels.LineMap{Tuple(groups)}()
+  dimsc, lm
 end
 
 # Complex values per static workgroup buffer at most (32 KB of ComplexF32): the pass rules are
@@ -241,15 +299,20 @@ function pass_kernel(R, G, σ, T, s, N, E = 1, B = 1; Nx = 0, Ny = 0, padx = (1,
                      pre = rhook > 0, post = rhook < 0, xreal = false, blue2 = false, ragged = false, rader = false, rpack = nothing, raw = false)
   rhook = abs(rhook)
   @lock PKERNELS_LOCK get!(PKERNELS, (R, G, σ, T, s, N, E, B, Nx, Ny, padx, pady, G * R > lim.nstat, rhook, pre, post, xreal, blue2, ragged, rader, rpack, raw)) do
-    # padded layouts (n1, pad): logical index L at L + pad ⌊L / n1⌋
-    PX = Int32.(padx); PY = Int32.(pady)
+    # padded layouts (n1, pad): logical index L at L + pad ⌊L / n1⌋; a LineMap (padx/pady of a
+    # plan over selected lines) maps through the same padmap
+    PX = padx isa Tuple ? Int32.(padx) : (padx, nothing); PY = pady isa Tuple ? Int32.(pady) : (pady, nothing)
+    plainx = padx isa Tuple ? padx == (1, 0) : true; plainy = pady isa Tuple ? pady == (1, 0) : true
+    # the addresses of the kernels that only read and write the plain layout (ragged lanes, Rader)
+    xr(ex) = padx isa Tuple ? ex : :(padmap($ex, $padx, nothing))
+    yr(ex) = pady isa Tuple ? ex : :(padmap($ex, $pady, nothing))
     rs = local_radices(R, blue2)
     m = N ÷ (R * s)
     sp = E * s                           # stride of q in memory
     Lp = E * N ÷ R                       # lanes per batch item
     batchlanes = Lp == 1 && G > 1        # one-pass transforms with E = 1: lanes are batch items
     @assert R * m * s == N
-    @assert ragged ? (s == 1 && m == 1 && (E > 1 || blue2) && rhook == 0 && padx == (1, 0) && pady == (1, 0)) :
+    @assert ragged ? (s == 1 && m == 1 && (E > 1 || blue2) && rhook == 0 && plainx && plainy) :
             batchlanes ? B % G == 0 : (Lp % G == 0 && (sp > 1 || m % G == 0))
     crossing = !ragged && sp > 1 && sp % G != 0   # lanes of a workgroup span several p: p, q per lane
     # ragged (one pass along a strided dimension): lanes are the E·B lines in memory order,
@@ -268,7 +331,7 @@ function pass_kernel(R, G, σ, T, s, N, E = 1, B = 1; Nx = 0, Ny = 0, padx = (1,
     @assert (Nx == 0 || s == 1) && (Ny == 0 || (m == 1 && (batchlanes || !transposed)))
     @assert !xreal || (Nx > 0 && padx == (1, 0))
     @assert !blue2 || (Nx > 0 && Ny > 0 && s == 1 && m == 1 && rhook == 0)
-    @assert !rader || (blue2 && ragged && Nx == Ny == N + 1 && !xreal && padx == pady == (1, 0))
+    @assert !rader || (blue2 && ragged && Nx == Ny == N + 1 && !xreal && plainx && plainy)
     # Rader (prime lines of length Nx = N + 1, see KAPlan): permutations from the cin table,
     # line l = e + E o at rbase(l) = o E Nx + e
     rpin(ii) = :(Base.unsafe_trunc(Int32, real(@inbounds cin[$ii + one(Int32)])))
@@ -502,18 +565,18 @@ function pass_kernel(R, G, σ, T, s, N, E = 1, B = 1; Nx = 0, Ny = 0, padx = (1,
       $(ystore(:(obase + ql + $(I(sp)) * ($(I(R)) * pl + $k))))
     end : Ny == 0 && ragged ? quote
       bl = $(lane(l)); ol = bl ÷ $(I(E)); el = bl - ol * $(I(E))
-      @inbounds y[ol * $(I(E * N)) + el + $(I(E)) * $k + one(Int32)] = v
+      @inbounds y[$(yr(:(ol * $(I(E * N)) + el + $(I(E)) * $k))) + one(Int32)] = v
     end : Ny == 0 ? quote
       $(twiddle ? twid(:($k * pss)) : nothing)
       $(ystore(:(ybase + $l + $(I(sp)) * $k)))
     end : rader ? quote
       rb = $(rbase(l))
-      @inbounds y[rb + $(I(E)) * $(rpout(k)) + one(Int32)] = v + x[rb + one(Int32)]
+      @inbounds y[$(yr(:(rb + $(I(E)) * $(rpout(k))))) + one(Int32)] = v + x[$(xr(:rb)) + one(Int32)]
     end : ragged ? quote
       # line bl = e + E o: element k of line o
       bl = $(lane(l)); ol = bl ÷ $(I(E)); el = bl - ol * $(I(E))
       if $k < $(I(Ny))
-        @inbounds y[ol * $(I(E * Ny)) + el + $(I(E)) * $k + one(Int32)] = ccmul(v, $(blue2 ? :cin : :cout)[$k + one(Int32)])
+        @inbounds y[$(yr(:(ol * $(I(E * Ny)) + el + $(I(E)) * $k))) + one(Int32)] = ccmul(v, $(blue2 ? :cin : :cout)[$k + one(Int32)])
       end
     end : quote
       # m = 1: lane b0 + l = e + E q, element q + s k along the dimension
@@ -567,7 +630,7 @@ function pass_kernel(R, G, σ, T, s, N, E = 1, B = 1; Nx = 0, Ny = 0, padx = (1,
             $(rpre && ahook ? :($(lb(:(l + $(I(G)) * j))) = $(aload(:(xbase + idx)))) :
               rpre ? :($(lb(:(l + $(I(G)) * j))) = $(xload(:(b0 + l), :j))) :
               Nx == 0 ? :(@inbounds $(lb(:(l + $(I(G)) * j))) = x[padmap(xbase + idx, $(PX[1]), $(PX[2])) + one(Int32)]) :
-              rader ? :(@inbounds $(lb(:(l + $(I(G)) * j))) = x[$(rbase(:l)) + $(rpin(:j)) + one(Int32)]) :
+              rader ? :(@inbounds $(lb(:(l + $(I(G)) * j))) = x[$(xr(:($(rbase(:l)) + $(rpin(:j))))) + one(Int32)]) :
               :(@inbounds $(lb(:(l + $(I(G)) * j))) = j < $(I(Nx)) ? ccmul($(bload(:($(lane(:l)) * $(I(xreal ? Nx + 1 : Nx))), I(1), :j)), cin[j + one(Int32)]) : zero(VT)))
           end
         end)
@@ -600,7 +663,7 @@ function pass_kernel(R, G, σ, T, s, N, E = 1, B = 1; Nx = 0, Ny = 0, padx = (1,
                   if $pc == zero(Int32)
                     $(pk === nothing ? quote
                         rb = $(rbase(qc))
-                        @inbounds y[rb + one(Int32)] = ra + x[rb + one(Int32)]
+                        @inbounds y[$(yr(:rb)) + one(Int32)] = ra + x[$(xr(:rb)) + one(Int32)]
                       end : quote
                         px0 = $(pload(lane(qc), :(zero(Int32))))
                         $(lb(:($qc + $(I(G * R))))) = ra + px0
@@ -623,7 +686,7 @@ function pass_kernel(R, G, σ, T, s, N, E = 1, B = 1; Nx = 0, Ny = 0, padx = (1,
                 pk !== nothing && Nx == 0 ? pload(pline(qc), :($pc + $(I((j - 1) * mm)))) :
                 Nx == 0 && ragged ? quote
                   bl = $(lane(qc)); ol = bl ÷ $(I(E)); el = bl - ol * $(I(E))
-                  x[ol * $(I(E * N)) + el + $(I(E)) * ($pc + $(I((j - 1) * mm))) + one(Int32)]
+                  x[$(xr(:(ol * $(I(E * N)) + el + $(I(E)) * ($pc + $(I((j - 1) * mm)))))) + one(Int32)]
                 end :
                 Nx == 0 ? :(x[padmap(xbase + $qc + $(I(ies)) * ($pc + $(I((j - 1) * mm))), $(PX[1]), $(PX[2])) + one(Int32)]) :
                 pk !== nothing && rader ? pload(lane(qc), rpin(:($pc + $(I((j - 1) * mm))))) :
@@ -631,7 +694,7 @@ function pass_kernel(R, G, σ, T, s, N, E = 1, B = 1; Nx = 0, Ny = 0, padx = (1,
                   pii = $pc + $(I((j - 1) * mm))
                   pii < $(I(Nx)) ? ccmul($(pload(lane(qc), :pii)), @inbounds(cin[pii + one(Int32)])) : zero(VT)
                 end :
-                rader ? :(x[$(rbase(qc)) + $(I(E)) * $(rpin(:($pc + $(I((j - 1) * mm))))) + one(Int32)]) :
+                rader ? :(x[$(xr(:($(rbase(qc)) + $(I(E)) * $(rpin(:($pc + $(I((j - 1) * mm)))))))) + one(Int32)]) :
                 ragged ? quote   # line bl = e + E o, element ii
                   bl = $(lane(qc)); ol = bl ÷ $(I(E)); el = bl - ol * $(I(E))
                   ii = $pc + $(I((j - 1) * mm))
@@ -809,7 +872,7 @@ function pass_kernel(R, G, σ, T, s, N, E = 1, B = 1; Nx = 0, Ny = 0, padx = (1,
             k = idx % $(I(R)); l = idx ÷ $(I(R))
             v = @inbounds $(lb(:(l + $(I(G)) * k)))
             $(twiddle ? twid(:((b0 + l) * k)) : nothing)
-            $(rader ? :(rb = $(rbase(:l)); @inbounds y[rb + $(rpout(:k)) + one(Int32)] = v + x[rb + one(Int32)]) :
+            $(rader ? :(rb = $(rbase(:l)); @inbounds y[$(yr(:(rb + $(rpout(:k))))) + one(Int32)] = v + x[$(xr(:rb)) + one(Int32)]) :
               Ny == 0 ? ystore(:(obase + $(I(R)) * (b0 + l) + k)) :
               :(if k < $(I(Ny)); @inbounds y[padmap($(lane(:l)) * $(I(Ny)) + k, $(PY[1]), $(PY[2])) + one(Int32)] = ccmul(v, $(blue2 ? :cin : :cout)[k + one(Int32)]); end))
           end
@@ -819,7 +882,8 @@ function pass_kernel(R, G, σ, T, s, N, E = 1, B = 1; Nx = 0, Ny = 0, padx = (1,
     gpb = batchlanes ? 1 : Lp ÷ G        # workgroups per batch item
     ngroups = ragged ? cld(NL, G) : batchlanes ? B ÷ G : B * gpb
     name = Symbol(crossing ? "ka_passx_" : "ka_pass_", R, "_", join(rs, "x"), "_G", G, "_s", s, "_N", N, "_E", E, "_B", B, "_",
-                  σ < 0 ? "f" : "b", "_", T, "_x", Nx, "_y", Ny, padx[2] > 0 ? "_px$(padx[1])x$(padx[2])" : "", pady[2] > 0 ? "_py$(pady[1])x$(pady[2])" : "",
+                  σ < 0 ? "f" : "b", "_", T, "_x", Nx, "_y", Ny, padx isa Tuple ? (padx[2] > 0 ? "_px$(padx[1])x$(padx[2])" : "") : "_lx$(string(hash(padx), base = 36))",
+                  pady isa Tuple ? (pady[2] > 0 ? "_py$(pady[1])x$(pady[2])" : "") : "_ly$(string(hash(pady), base = 36))",
                   dyn ? "_dyn" : "", rhook == 0 ? "" : string("_h", rhook, rpre ? "p" : "", rpost ? "q" : ""), xreal ? "_xr" : "", blue2 ? "_b2" : "", ragged ? "_rg" : "", rader ? "_rd" : "", pk === nothing ? "" : "_$(pk)S$(PS)L$(PL)")
     idxpre = quote
       ob = $(batchlanes || ragged ? :(zero(Int32)) : :(grp ÷ $(I(gpb))))
@@ -1124,9 +1188,12 @@ mutable struct KAPlan{T,N,B} <: AbstractFFTs.Plan{Complex{T}}
   backend::B
   gmax::Int
   rhook::Int                    # real-transform hook in use (see pass_kernel), 0 for complex plans; 9: rpack
+  layout::Vector{Tuple{Symbol,Int,Int}}   # (buffer, offset, length) in a caller's scratch vector
+  buffers::Bool                 # false: no own buffers, the steps name them and each call passes a scratch
+  lines::Any                    # the selected lines (the `lines` keyword) or nothing for all lines
   pinv::AbstractFFTs.Plan       # set by AbstractFFTs.inv on first use
-  KAPlan{T,N,B}(sz, region, σ, radices, steps, bufs, backend, gmax, rhook = 0) where {T,N,B} =
-    new{T,N,B}(sz, region, σ, radices, steps, bufs, backend, gmax, rhook)
+  KAPlan{T,N,B}(sz, region, σ, radices, steps, bufs, backend, gmax, rhook = 0, layout = Tuple{Symbol,Int,Int}[], buffers = true, lines = nothing) where {T,N,B} =
+    new{T,N,B}(sz, region, σ, radices, steps, bufs, backend, gmax, rhook, layout, buffers, lines)
 end
 
 # DFT along the dimensions `region` of an array of size `dims` (column major). The buffers :a
@@ -1144,12 +1211,24 @@ plan_gmax(backend, dims) =
   nameof(typeof(backend)) === :CUDABackend && length(dims) == 1 && 2^13 <= dims[1] <= 2^18 ? 8 : 64
 
 function KAPlan(backend, ::Type{T}, dims::NTuple{D,Int}, σ; region = 1:D, radices = nothing, gmax = plan_gmax(backend, dims), rhook = 0, rtab = nothing, xreal = false, blueG = nothing, rpack = nothing,
+                buffers = true, lines = nothing,
                 lim = device_limits(backend, T),   # override: hardware limits (rule tuning)
                 pad = default_pad(dims, region, T, device_profile(backend), lim)) where {T,D}
   region = FFTL.normregion(region, D)
   all(>=(1), dims) || throw(ArgumentError("array size must be positive"))
+  # selected lines: the passes run on the compact array (the other dimensions cut to their
+  # selected counts); the first pass reads x and the last writes y through the line map
+  fulldims = dims; lm = nothing
+  if lines !== nothing
+    length(region) == 1 || throw(ArgumentError("lines needs a plan along one dimension (region = d)"))
+    rhook == 0 && rpack === nothing && !xreal || throw(ArgumentError("lines works with complex plans only"))
+    dims[region[1]] > 1 || throw(ArgumentError("lines along a dimension of length 1"))
+    dims, lm = line_layout(dims, region[1], lines)
+    lm === nothing && (lines = nothing)
+  end
   filter!(d -> dims[d] > 1, region)          # a DFT of length 1 is the identity
-  isempty(region) && return KAPlan{T,D,typeof(backend)}(dims, region, σ, Vector{Int}[], Any[], Dict{Symbol,Any}(), backend, gmax)
+  empty = KAPlan{T,D,typeof(backend)}(fulldims, region, σ, Vector{Int}[], Any[], Dict{Symbol,Any}(), backend, gmax, 0, Tuple{Symbol,Int,Int}[], buffers, lines)
+  (isempty(region) || any(==(0), dims)) && return empty
   prof = device_profile(backend)
   specs = Any[]; rsall = Vector{Int}[]
   dummy = KA.allocate(backend, Complex{T}, 1)
@@ -1275,6 +1354,20 @@ function KAPlan(backend, ::Type{T}, dims::NTuple{D,Int}, σ; region = 1:D, radic
   padded = [pad > 0 && specs[i].dst in (:a, :b) && (bigstride(specs[i]) || bigstride(specs[i+1])) for i in 1:length(specs)-1]
   push!(padded, false)
   lay(p) = p ? (dims[1], pad) : (1, 0)
+  # y holds intermediate results too, where they are complex values of the plain layout: going
+  # backwards from y, each array-sized intermediate takes y unless its reader writes y (then :a);
+  # padded ones alternate between :a and :b. A chain of passes then needs one buffer, not two.
+  if lm === nothing && rhook == 0 && all(sp -> get(sp, :rpack, nothing) === nothing && !get(sp, :xreal, false), specs)
+    nxt = :y
+    for i in length(specs)-1:-1:1
+      v = specs[i].dst
+      if v in (:a, :b)
+        v = padded[i] ? (nxt === :a ? :b : :a) : (nxt === :y ? :a : :y)
+        specs[i] = merge(specs[i], (dst = v,)); specs[i+1] = merge(specs[i+1], (src = v,))
+      end
+      nxt = v
+    end
+  end
   # CUDA launches every pass as a raw kernel compiled here: a call costs about the bare CUDA.jl
   # launch, the KernelAbstractions path about 2 µs more per pass (A6000, small transforms)
   raw = nameof(typeof(backend)) === :CUDABackend
@@ -1288,7 +1381,8 @@ function KAPlan(backend, ::Type{T}, dims::NTuple{D,Int}, σ; region = 1:D, radic
       sp = merge(sp, (ragged = true,))
     end
     k, W, groups, bytes = pass_kernel(sp.R, G, sp.σ, T, sp.s, sp.M, sp.E, sp.B; Nx = sp.Nx, Ny = sp.Ny,
-                                      padx = lay(i > 1 && padded[i-1]), pady = lay(padded[i]), lim = lim,
+                                      padx = i == 1 && lm !== nothing ? lm : lay(i > 1 && padded[i-1]),
+                                      pady = i == length(specs) && lm !== nothing ? lm : lay(padded[i]), lim = lim,
                                       rhook = get(sp, :rh, 0), pre = get(sp, :pre, get(sp, :rh, 0) == 1),
                                       post = get(sp, :post, get(sp, :rh, 0) == -1), xreal = get(sp, :xreal, false),
                                       blue2 = get(sp, :blue2, false), ragged = get(sp, :ragged, false), rader = get(sp, :rader, false), rpack = get(sp, :rpack, nothing), raw)
@@ -1318,7 +1412,7 @@ function KAPlan(backend, ::Type{T}, dims::NTuple{D,Int}, σ; region = 1:D, radic
         rD = cu.CuArray{T,nd}(undef, ntuple(zero, nd)); dD = cu.CuArray{Complex{T},nd}(undef, ntuple(zero, nd))
       end
       ya = sp.dst === :y ? ((get(sp, :post, false) && get(sp, :rh, 0) >= 2) || pkm in (:dct2, :dst2, :c2r, :c2re, :dct2e, :dst2e) ? rD : dD) : d1
-      xa = sp.src === :x ? ((get(sp, :pre, false) && get(sp, :rh, 0) >= 2) || get(sp, :xreal, false) || pkm in (:r2c, :dct2, :dst2, :r2ce, :dct2e, :dst2e) ? rD : dD) : d1
+      xa = sp.src === :y ? dD : sp.src === :x ? ((get(sp, :pre, false) && get(sp, :rh, 0) >= 2) || get(sp, :xreal, false) || pkm in (:r2c, :dct2, :dst2, :r2ce, :dct2e, :dst2e) ? rD : dD) : d1
       kk = Base.invokelatest(dcc, k, ya, xa, tw, tw, tw, bytes, bytes > 0 ? 0 : W)
       push!(steps, (RawLaunch(kk, W, groups, bytes, (ya, xa, tw, sp.cin, sp.cout), cu), groups * W, tw, sp.cin, sp.cout, sp.src, sp.dst))
     else
@@ -1328,13 +1422,20 @@ function KAPlan(backend, ::Type{T}, dims::NTuple{D,Int}, σ; region = 1:D, radic
   end
   n = prod(dims)
   used = Set(x for st in steps for x in st[6:7])
+  layout = Tuple{Symbol,Int,Int}[]; off = 0
+  for b in (:a, :b, :c, :d)
+    b in used || continue
+    len = b in (:a, :b) ? n + pad * (n ÷ dims[1]) : scratch
+    push!(layout, (b, off, len)); off += len
+  end
   bufs = Dict{Symbol,Any}()
-  for b in (:a, :b); b in used && (bufs[b] = KA.allocate(backend, Complex{T}, n + pad * (n ÷ dims[1]))); end
-  for b in (:c, :d); b in used && (bufs[b] = KA.allocate(backend, Complex{T}, scratch)); end
-  # the steps hold their scratch arrays themselves (:x and :y stay names of the call's arrays)
-  res(b) = b === :x || b === :y ? b : bufs[b]
-  steps = Any[(st[1:5]..., res(st[6]), res(st[7])) for st in steps]
-  KAPlan{T,D,typeof(backend)}(dims, region, σ, rsall, steps, bufs, backend, gmax, rhook)
+  if buffers
+    for (b, _, len) in layout; bufs[b] = KA.allocate(backend, Complex{T}, len); end
+    # the steps hold their scratch arrays themselves (:x and :y stay names of the call's arrays)
+    res(b) = b === :x || b === :y ? b : bufs[b]
+    steps = Any[(st[1:5]..., res(st[6]), res(st[7])) for st in steps]
+  end
+  KAPlan{T,D,typeof(backend)}(fulldims, region, σ, rsall, steps, bufs, backend, gmax, rhook, layout, buffers, lines)
 end
 
 # Passes with the element-wise hooks 4–7 hold more values per thread. Metal allows only 448 threads
@@ -1400,18 +1501,35 @@ function launch_raw!(r::RawLaunch{K,F,A,B}, y, x, tw, cin, cout) where {K,F,A,B}
   return
 end
 
-function launch!(y, x, P::KAPlan)
-  isempty(P.steps) && return copyto!(y, x)
+# `sc`: the plan's buffers as a NamedTuple of scratch views (plans without own buffers)
+function launch!(y, x, P::KAPlan, sc = nothing)
+  isempty(P.steps) && return P.lines === nothing ? copyto!(y, x) : y   # no selected line
+  P.buffers || sc !== nothing || throw(ArgumentError("the plan has no own buffers: pass a scratch array, mul!(y, p, x, scratch) (FFTL.scratch_size(p) elements)"))
   for st in P.steps
-    run_step!(st, y, x)
+    run_step!(st, y, x, sc)
   end
   y
 end
 
+# the plan's buffers as views of `scratch` (any dense array of Complex{T}; at least
+# scratch_size(p) elements)
+function scratch_views(P::KAPlan{T}, scratch) where {T}
+  P.buffers && return nothing
+  eltype(scratch) === Complex{T} || throw(ArgumentError("scratch must have element type Complex{$T}"))
+  n = FFTL.scratch_size(P)
+  length(scratch) >= n || throw(DimensionMismatch("scratch has $(length(scratch)) elements, the plan needs $n"))
+  v = vec(scratch)
+  NamedTuple{Tuple(first.(P.layout))}(Tuple(view(v, off+1:off+len) for (_, off, len) in P.layout))
+end
+
+FFTL.scratch_size(P::KAPlan) = P.buffers ? 0 : sum(l[3] for l in P.layout; init = 0)
+
+buffer(b, y, x, sc) = b === :x ? x : b === :y ? y : b isa Symbol ? getfield(sc, b) : b
+
 # a function barrier per step: the step's tuple type is concrete here
-function run_step!((kern, nd, tw, cin, cout, src, dst), y, x)
-  s = src === :x ? x : src === :y ? y : src
-  d = dst === :x ? x : dst === :y ? y : dst
+function run_step!((kern, nd, tw, cin, cout, src, dst), y, x, sc = nothing)
+  s = buffer(src, y, x, sc)
+  d = buffer(dst, y, x, sc)
   if kern isa RawLaunch
     launch_raw!(kern, d, s, tw, cin, cout)
   else
@@ -1440,11 +1558,17 @@ function LinearAlgebra.mul!(y::AbstractArray{Complex{T}}, p::KAPlan{T}, x::Abstr
   launch!(y, x, p)
 end
 
+function LinearAlgebra.mul!(y::AbstractArray{Complex{T}}, p::KAPlan{T}, x::AbstractArray{Complex{T}}, scratch::AbstractArray) where {T}
+  size(x) == p.sz && size(y) == p.sz || throw(DimensionMismatch("plan for $(p.sz), arrays $(size(x)), $(size(y))"))
+  y === x && throw(ArgumentError("in-place transforms are not supported: y and x must differ"))
+  launch!(y, x, p, scratch_views(p, scratch))
+end
+
 Base.:*(p::KAPlan{T}, x::AbstractArray{Complex{T}}) where {T} = mul!(similar(x), p, x)
 Base.:*(p::KAPlan{T}, x::AbstractArray{<:Number}) where {T} = p * Complex{T}.(x)
 
 function AbstractFFTs.plan_inv(p::KAPlan{T}) where {T}
-  AbstractFFTs.ScaledPlan(KAPlan(p.backend, T, p.sz, -p.σ; region = p.region, gmax = p.gmax),
+  AbstractFFTs.ScaledPlan(KAPlan(p.backend, T, p.sz, -p.σ; region = p.region, gmax = p.gmax, buffers = p.buffers, lines = p.lines),
                           AbstractFFTs.normalization(T, p.sz, p.region))
 end
 
